@@ -1,0 +1,527 @@
+//kage:unit pixels
+
+package main
+
+// Uniform variables passed from Go.
+var Time float
+var Mouse vec2
+var Resolution vec2
+var MouseActive float
+var Mode float
+var Volume float
+var Bass float
+var Mids float
+var Treble float
+var Bands [8]float
+
+// --- Mode 0: Spiral (audio-reactive) ---
+func modeSpiral(uv vec2, center vec2, t float) vec3 {
+	r := length(uv - center)
+	theta := atan2(uv.y - center.y, uv.x - center.x)
+
+	// Audio-reactive zoom pulse.
+	pulse := 1.0 + Bass * 0.3 * sin(t * 3.0)
+	rScaled := r * pulse
+
+	spiralAngle := theta + rScaled * 6.0 + sin(t * 0.3 * rScaled * 3.0) * 0.5
+	z := vec2(cos(spiralAngle), sin(spiralAngle)) * rScaled
+
+	w := z
+	w = vec2(
+		cos(w.y*1.5+t*0.17) + sin(w.x*2.0+t*0.3),
+		sin(w.x*1.5-t*0.17) + cos(w.y*2.0+t*0.3),
+	) * 0.4
+
+	w2 := w
+	w2 = vec2(
+		sin(w2.y*2.0+t*0.73) * cos(w2.x*1.5+t*0.41),
+		cos(w2.x*2.0-t*0.73) * sin(w2.y*1.5+t*0.17),
+	) * 0.3
+
+	w3 := vec2(
+		cos(w2.y*3.0+t*0.3+t*0.73) + sin(w2.x*2.5+t*0.41),
+		sin(w2.x*3.0-t*0.3) + cos(w2.y*2.5+t*0.17),
+	) * 0.2
+
+	power := 2.0 + sin(t*0.3) * 1.5 + Bass * 2.0
+	polarR := length(w3 + 0.001)
+	polarTheta := atan2(w3.y, w3.x)
+	z_power := vec2(
+		pow(polarR, power) * cos(polarTheta * power + t*0.41),
+		pow(polarR, power) * sin(polarTheta * power + t*0.41),
+	)
+
+	feedback := vec2(
+		sin(z_power.y*2.0+t*0.17) + cos(z_power.x*1.5-t*0.3),
+		cos(z_power.x*2.0+t*0.73) + sin(z_power.y*1.5-t*0.41),
+	) * 0.25
+
+	combined := w3 + feedback
+
+	if MouseActive > 0.5 {
+		mouseDist := length(uv - Mouse)
+		mouseAngle := atan2(uv.y - Mouse.y, uv.x - Mouse.x)
+		mouseForce := vec2(
+			sin(mouseAngle + t * 2.0) / (mouseDist + 0.1),
+			cos(mouseAngle + t * 2.0) / (mouseDist + 0.1),
+		) * 0.05
+		combined += mouseForce * sin(t * 3.0)
+	}
+
+	mag1 := length(combined)
+	angle1 := atan2(combined.y, combined.x)
+
+	folded := combined
+	for i := 0; i < 4; i++ {
+		folded = vec2(
+			abs(folded.x) - 0.5 + 0.5,
+			abs(folded.y) - 0.5 + 0.5,
+		) + sin(mag1 + t * (0.5 + float(i) * 0.3)) * 0.1
+		mag1 = length(folded)
+	}
+
+	ch1 := sin(mag1 * 5.0 - t * 2.0) * 0.5 + 0.5
+	ch2 := sin(angle1 * 3.0 + sin(mag1 * 4.0 + t) * 2.0) * 0.5 + 0.5
+	ch3 := sin(mag1 * 4.0 - t * 1.5 + angle1) * 0.5 + 0.5
+
+	spiralDensity := sin(theta * 8.0 + r * 10.0 - t * 3.0) * 0.5 + 0.5
+	spiralDensity *= exp(-r * 2.0)
+
+	// Audio-reactive color palette shifts.
+	paletteShift := Mids * 3.0
+	palette1 := vec3(
+		sin(ch1 * 6.28318 + paletteShift + 0.0) * 0.5 + 0.5,
+		sin(ch1 * 6.28318 + paletteShift + 2.094) * 0.5 + 0.5,
+		sin(ch1 * 6.28318 + paletteShift + 4.189) * 0.5 + 0.5,
+	)
+	palette2 := vec3(
+		sin(ch2 * 6.28318 + t * 0.5 + Mids * 2.0) * 0.5 + 0.5,
+		sin(ch2 * 6.28318 + 1.571 + t * 0.3 + Mids * 2.0) * 0.5 + 0.5,
+		sin(ch2 * 6.28318 + 3.142 + t * 0.7 + Mids * 2.0) * 0.5 + 0.5,
+	)
+	palette3 := vec3(
+		sin(ch3 * 6.28318 + t * 0.8 + Treble) * 0.5 + 0.5,
+		sin(ch3 * 6.28318 + 1.047 + t * 0.6 + Treble * 0.5) * 0.5 + 0.5,
+		sin(ch3 * 6.28318 + 2.094 + t * 0.4 + Treble * 0.3) * 0.5 + 0.5,
+	)
+
+	totalMag := length(combined) + 0.001
+	blend1 := sin(totalMag * 2.0 + t + Bass * 3.0) * 0.5 + 0.5
+	blend2 := cos(totalMag * 3.0 - t * 1.3 + Bass * 2.0) * 0.5 + 0.5
+	blend3 := sin(totalMag * 1.5 + t * 0.7 + angle1) * 0.5 + 0.5
+	blendSum := blend1 + blend2 + blend3 + 0.001
+	blend1 /= blendSum
+	blend2 /= blendSum
+	blend3 /= blendSum
+
+	result := palette1 * blend1 + palette2 * blend2 + palette3 * blend3
+	result += vec3(0.3, 0.15, 0.5) * spiralDensity * 0.5
+
+	vignette := 1.0 - smoothstep(0.2, 0.9, r)
+	result *= mix(0.3, 1.0, vignette)
+
+	// Audio-reactive center glow.
+	centerGlow := exp(-r * 4.0) * (0.8 + 0.2 * sin(t * 2.0) + Bass * 1.5)
+	result += vec3(0.2, 0.3, 0.5) * centerGlow
+
+	if MouseActive > 0.5 {
+		mouseDist := length(uv - Mouse)
+		mouseGlow := exp(-mouseDist * 5.0) * 0.6
+		result += vec3(0.5, 0.3, 0.8) * mouseGlow * (0.5 + 0.5 * sin(t * 4.0))
+	}
+
+	// Treble sparkle.
+	sparkle := step(0.95, sin(theta * 20.0 + r * 30.0 + t * 5.0)) * Treble * 0.3
+	result += vec3(1.0) * sparkle
+
+	result = result / (result + 0.5)
+	result = pow(result, vec3(0.85))
+
+	return result
+}
+
+// --- Mode 1: Mandelbrot Set (audio-reactive) ---
+func modeMandelbrot(uv vec2, center vec2, t float) vec3 {
+	// Audio-reactive zoom and pan.
+	zoom := 1.0 + Bass * 0.5
+	panX := sin(t * 0.1) * 0.1 + Bass * 0.3
+	panY := cos(t * 0.13) * 0.1 + Mids * 0.2
+
+	cx := (uv.x - 0.5) * 3.5 / zoom - 0.5 + panX
+	cy := (uv.y - 0.5) * 2.0 / zoom + panY
+
+	zx := 0.0
+	zy := 0.0
+	resultIter := 80
+
+	for iter := 0; iter < 80; iter += 1 {
+		zx2 := zx * zx
+		zy2 := zy * zy
+		if zx2 + zy2 <= 4.0 {
+			zy = 2.0 * zx * zy + cy
+			zx = zx2 - zy2 + cx
+			resultIter = iter
+		}
+	}
+
+	if resultIter == 79 {
+		return vec3(0.0, 0.0, 0.02)
+	}
+
+	zn := sqrt(zx * zx + zy * zy)
+	escapeIter := resultIter + 1
+	smoothIter := float(escapeIter) - log2(log2(zn)) + 4.0
+
+	// Audio-reactive color cycling.
+	c1 := sin(smoothIter * 0.15 - t * 0.5 + Bass * 4.0) * 0.5 + 0.5
+	c2 := sin(smoothIter * 0.12 - t * 0.4 + 2.094 + Mids * 3.0) * 0.5 + 0.5
+	c3 := sin(smoothIter * 0.18 - t * 0.6 + 4.189 + Treble * 2.0) * 0.5 + 0.5
+
+	edgeGlow := exp(-float(escapeIter) * 0.15) * (0.8 + Treble * 2.0)
+	return vec3(c1 + edgeGlow * 0.3, c2 + edgeGlow * 0.5, c3 + edgeGlow)
+}
+
+// --- Mode 2: Julia Set (audio-reactive) ---
+func modeJulia(uv vec2, center vec2, t float) vec3 {
+	// Audio-reactive c parameter.
+	cx := sin(t * 0.2) * 0.7 + Bass * 0.5
+	cy := cos(t * 0.15) * 0.7 + Mids * 0.4
+
+	zx := (uv.x - 0.5) * 3.0
+	zy := (uv.y - 0.5) * 2.0
+
+	resultIter := 100
+	for iter := 0; iter < 100; iter += 1 {
+		zx2 := zx * zx
+		zy2 := zy * zy
+		if zx2 + zy2 <= 4.0 {
+			temp := zx * zx - zy * zy + cx
+			zy = 2.0 * zx * zy + cy
+			zx = temp
+			resultIter = iter
+		}
+	}
+
+	if resultIter == 99 {
+		return vec3(0.0, 0.0, 0.05)
+	}
+
+	zn := sqrt(zx * zx + zy * zy)
+	escapeIter := resultIter + 1
+	smoothIter := float(escapeIter) - log2(log2(zn)) + 4.0
+
+	c1 := sin(smoothIter * 0.1 + t * 0.3 + Bass * 3.0) * 0.5 + 0.5
+	c2 := sin(smoothIter * 0.08 + t * 0.25 + 2.094 + Mids * 2.0) * 0.5 + 0.5
+	c3 := sin(smoothIter * 0.12 + t * 0.35 + 4.189 + Treble * 2.5) * 0.5 + 0.5
+
+	edgeGlow := exp(-float(escapeIter) * 0.12) * (1.0 + Treble * 3.0)
+	return vec3(c1 + edgeGlow * 0.2, c2 + edgeGlow * 0.4, c3 + edgeGlow * 0.8)
+}
+
+// --- Mode 3: Lissajous (audio-reactive) ---
+func modeLissajous(uv vec2, center vec2, t float) vec3 {
+	r := length(uv - center)
+	result := vec3(0.0)
+
+	for i := 0; i < 3; i++ {
+		freqA := 3.0 + float(i) * 2.0 + Bass * 5.0
+		freqB := 2.0 + float(i) * 3.0 + Mids * 4.0
+		delta := t * 0.5 + float(i) * 1.047
+
+		x := sin(freqA * t * 0.3 + delta)
+		y := sin(freqB * t * 0.3 + delta * 0.7)
+
+		cx := x * 0.35 + 0.5
+		cy := y * 0.35 + 0.5
+		dist := length(uv - vec2(cx, cy))
+
+		thickness := 0.01 + 0.005 * sin(t + float(i)) + Treble * 0.01
+		line := exp(-dist * dist / (thickness * thickness))
+
+		c1 := sin(float(i) * 2.094 + t * 0.5 + Bass * 2.0) * 0.5 + 0.5
+		c2 := sin(float(i) * 2.094 + 2.094 + t * 0.4 + Mids * 2.0) * 0.5 + 0.5
+		c3 := sin(float(i) * 2.094 + 4.189 + t * 0.6 + Treble) * 0.5 + 0.5
+
+		result += vec3(c1, c2, c3) * line * 2.0
+	}
+
+	bg := exp(-r * 1.5) * (0.1 + Volume * 0.3)
+	result += vec3(bg * sin(t * 0.3) * 0.5 + bg * 0.5, bg * 0.3, bg * sin(t * 0.5 + 2.094) * 0.5 + bg * 0.3)
+
+	if MouseActive > 0.5 {
+		mouseDist := length(uv - Mouse)
+		result += vec3(0.5, 0.3, 0.8) * exp(-mouseDist * 8.0) * 0.5
+	}
+
+	result = result / (result + 0.5)
+	result = pow(result, vec3(0.9))
+
+	return result
+}
+
+// --- Mode 4: Torus Knot (audio-reactive) ---
+func modeTorusKnot(uv vec2, center vec2, t float) vec3 {
+	r := length(uv - center)
+
+	p := 2.0 + Bass * 2.0
+	q := 3.0 + Mids * 2.0
+	theta := t * 0.3
+
+	kx := cos(q * theta) * (1.0 + 0.5 * cos(p * q * theta))
+	ky := sin(q * theta) * (1.0 + 0.5 * cos(p * q * theta))
+	kz := sin(p * q * theta)
+
+	kx = kx * 0.35 + 0.5
+	ky = ky * 0.35 + 0.5
+	kz = kz * 0.5 + 0.5
+
+	dist := length(uv - vec2(kx, ky))
+	thickness := 0.008 + 0.004 * sin(t * 2.0) + Treble * 0.008
+	line := exp(-dist * dist / (thickness * thickness))
+
+	c1 := sin(kz * 6.28318 + t * 0.5 + Bass * 2.0) * 0.5 + 0.5
+	c2 := sin(kz * 6.28318 + t * 0.4 + 2.094 + Mids * 2.0) * 0.5 + 0.5
+	c3 := sin(kz * 6.28318 + t * 0.6 + 4.189 + Treble) * 0.5 + 0.5
+
+	glow := exp(-dist * 20.0) * (0.5 + Volume * 2.0)
+	for i := 0; i < 3; i++ {
+		angle := t * 0.3 + float(i) * 2.094
+		orbitX := cos(angle) * 0.15 + 0.5
+		orbitY := sin(angle) * 0.15 + 0.5
+		orbitDist := length(uv - vec2(orbitX, orbitY))
+		glow += exp(-orbitDist * 15.0) * 0.3
+	}
+
+	result := vec3(c1, c2, c3) * line * 3.0 + vec3(c1 * 0.5, c2 * 0.5, c3 * 0.5) * glow
+	bg := exp(-r * 1.0) * (0.05 + Volume * 0.1)
+	result += vec3(bg, bg * 0.5, bg * 0.8)
+
+	if MouseActive > 0.5 {
+		mouseDist := length(uv - Mouse)
+		result += vec3(0.3, 0.5, 0.8) * exp(-mouseDist * 8.0) * 0.5
+	}
+
+	result = result / (result + 0.5)
+	result = pow(result, vec3(0.9))
+
+	return result
+}
+
+// --- Mode 5: Reaction-Diffusion (audio-reactive) ---
+func modeReactionDiffusion(uv vec2, center vec2, t float) vec3 {
+	r := length(uv - center)
+	gridSize := 128.0
+	gx := uv.x * gridSize
+	gy := uv.y * gridSize
+
+	cx := floor(gx)
+	cy := floor(gy)
+	sx := gx - cx
+	sy := gy - cy
+
+	timeStep := t * 0.5 + Volume * 2.0
+	feedRate := 0.035 + 0.01 * sin(t * 0.1) + Bass * 0.02
+	killRate := 0.065 + 0.01 * cos(t * 0.13) + Mids * 0.02
+
+	seed1 := exp(-((gx - 64.0) * (gx - 64.0) + (gy - 36.0) * (gy - 36.0)) / (4.0 - Volume * 2.0))
+	seed2 := exp(-((gx - 64.0 + sin(timeStep * 3.0) * 20.0) * (gx - 64.0 + sin(timeStep * 3.0) * 20.0) + (gy - 36.0 + cos(timeStep * 2.5) * 20.0) * (gy - 36.0 + cos(timeStep * 2.5) * 20.0)) / (4.0 - Volume * 2.0))
+
+	dx := sin(gx * 0.5 + timeStep) * cos(gy * 0.3 + timeStep * 0.7)
+	dy := cos(gx * 0.4 + timeStep * 0.8) * sin(gy * 0.5 + timeStep * 0.6)
+
+	u := 1.0 / (1.0 + exp(-(seed1 * 5.0 + dx * 0.5)))
+	v := seed2 * 3.0 / (1.0 + exp(-(seed2 * 3.0 - dy * 0.3)))
+
+	uvProduct := u * v * v
+	u = u - uvProduct + feedRate * (1.0 - u)
+	v = v + uvProduct - (killRate + feedRate) * v
+
+	u = mix(u, u + dx * 0.1, sx * sy)
+	v = mix(v, v + dy * 0.1, (1.0 - sx) * (1.0 - sy))
+
+	c1 := sin(u * 10.0 + v * 5.0 + t * 0.3 + Bass * 3.0) * 0.5 + 0.5
+	c2 := sin(u * 8.0 - v * 3.0 + t * 0.4 + 2.094 + Mids * 2.0) * 0.5 + 0.5
+	c3 := sin(u * 6.0 + v * 7.0 + t * 0.5 + 4.189 + Treble * 2.0) * 0.5 + 0.5
+
+	result := vec3(c1, c2, c3) * 0.8
+
+	if MouseActive > 0.5 {
+		mgx := Mouse.x * gridSize
+		mgy := Mouse.y * gridSize
+		mouseSeed := exp(-((gx - mgx) * (gx - mgx) + (gy - mgy) * (gy - mgy)) / 2.0)
+		result += vec3(0.5, 0.3, 0.8) * mouseSeed * 0.5
+	}
+
+	vignette := 1.0 - smoothstep(0.15, 0.85, r)
+	result *= mix(0.2, 1.0, vignette)
+
+	result = result / (result + 0.3)
+	result = pow(result, vec3(0.85))
+
+	return result
+}
+
+// --- Mode 6: Waveform Visualizer (audio-reactive) ---
+func modeWaveform(uv vec2, center vec2, t float) vec3 {
+	r := length(uv - center)
+	xNorm := uv.x
+	yNorm := uv.y
+	result := vec3(0.0)
+
+	barCount := 128
+	barX := floor(xNorm * float(barCount)) / float(barCount)
+
+	bandIdx := int(barX * 7.0)
+	if bandIdx < 0 { bandIdx = 0 }
+	if bandIdx > 7 { bandIdx = 7 }
+
+	bandVal := Bands[bandIdx]
+
+	// Draw waveform lines with audio-reactive amplitude.
+	amplitude := 0.3 + bandVal * 0.7
+
+	for w := 0; w < 3; w++ {
+		freq := 20.0 + float(w) * 15.0
+		phase := t * 2.0 + float(w) * 1.047
+		y := 0.5 + sin(barX * freq + phase) * amplitude * (0.5 + float(w) * 0.2)
+
+		dist := abs(yNorm - y)
+		thickness := 0.003 + Treble * 0.005
+		line := exp(-dist * dist / (thickness * thickness))
+
+		c1 := sin(float(w) * 2.094 + t * 0.5 + Bass * 2.0) * 0.5 + 0.5
+		c2 := sin(float(w) * 2.094 + 2.094 + t * 0.4 + Mids * 2.0) * 0.5 + 0.5
+		c3 := sin(float(w) * 2.094 + 4.189 + t * 0.6 + Treble * 2.0) * 0.5 + 0.5
+
+		result = vec3(c1, c2, c3) * line * 2.0
+	}
+
+	// Draw horizontal frequency bars.
+	for i := 0; i < 8; i++ {
+		barXpos := float(i) / 7.0
+		barWidth := 0.008
+		barDist := abs(xNorm - barXpos)
+
+		if barDist < barWidth {
+			bandHeight := 0.1 + Bands[i] * 0.6
+			barTop := 0.15 + bandHeight
+			barDistY := abs(yNorm - (0.15 + bandHeight * 0.5))
+
+			if yNorm < barTop && yNorm > 0.15 {
+				line := 1.0 - barDistY / (bandHeight * 0.5)
+				line = max(0.0, line)
+
+				c1 := sin(float(i) * 0.8 + t * 0.3) * 0.5 + 0.5
+				c2 := sin(float(i) * 0.8 + 2.094 + t * 0.2) * 0.5 + 0.5
+				c3 := sin(float(i) * 0.8 + 4.189 + t * 0.4) * 0.5 + 0.5
+
+				result += vec3(c1, c2, c3) * Bands[i] * 1.5
+			}
+		}
+	}
+
+	bg := exp(-r * 1.5) * (0.05 + Volume * 0.15)
+	result += vec3(bg * 0.3, bg * 0.5, bg * 0.8)
+
+	centerLine := exp(-abs(yNorm - 0.5) * 500.0) * 0.3
+	result += vec3(0.5, 0.5, 0.7) * centerLine
+
+	result = result / (result + 0.5)
+	result = pow(result, vec3(0.9))
+
+	return result
+}
+
+// --- Mode 7: Audio-Reactive Particles ---
+func modeParticles(uv vec2, center vec2, t float) vec3 {
+	r := length(uv - center)
+	result := vec3(0.0)
+
+	particleCount := int(20.0 + Volume * 60.0)
+	if particleCount < 5 { particleCount = 5 }
+
+	for i := 0; i < 80; i = i + 1 {
+		if i >= particleCount { break }
+		h := float(i) * 137.508 + t * 50.0
+		px := mod(h, 1.0)
+		h2 := float(i) * 265.508 + t * 30.0
+		py := mod(h2, 1.0)
+
+		bandIdx := i % 8
+		bandForce := Bands[bandIdx]
+
+		orbitAngle := float(i) * 0.5 + t * (1.0 + Bass * 2.0)
+		orbitRadius := 0.1 + bandForce * 0.35
+		orbitX := cos(orbitAngle) * orbitRadius + 0.5
+		orbitY := sin(orbitAngle) * orbitRadius + 0.5
+
+		px = px * 0.3 + orbitX * 0.7
+		py = py * 0.3 + orbitY * 0.7
+
+		dist := length(uv - vec2(px, py))
+		particleSize := 0.005 + bandForce * 0.02
+		glow := exp(-dist * dist / (particleSize * particleSize))
+
+		c1 := sin(float(bandIdx) * 0.8 + t * 0.3 + Bass * 2.0) * 0.5 + 0.5
+		c2 := sin(float(bandIdx) * 0.8 + 2.094 + t * 0.2 + Mids * 2.0) * 0.5 + 0.5
+		c3 := sin(float(bandIdx) * 0.8 + 4.189 + t * 0.4 + Treble * 2.0) * 0.5 + 0.5
+
+		result += vec3(c1, c2, c3) * glow * bandForce * 2.0
+	}
+
+	for ring := 0; ring < 5; ring++ {
+		ringRadius := 0.1 + float(ring) * 0.12 + Bass * 0.15 * sin(t * 2.0 + float(ring))
+		ringDist := abs(r - ringRadius)
+		ringWidth := 0.005 + Treble * 0.015
+		ringGlow := exp(-ringDist * ringDist / (ringWidth * ringWidth))
+
+		bandIdx := ring % 8
+		ringIntensity := Bands[bandIdx]
+
+		c1 := sin(float(ring) * 1.2 + t * 0.5) * 0.5 + 0.5
+		c2 := sin(float(ring) * 1.2 + 2.094 + t * 0.4) * 0.5 + 0.5
+		c3 := sin(float(ring) * 1.2 + 4.189 + t * 0.6) * 0.5 + 0.5
+
+		result += vec3(c1, c2, c3) * ringGlow * ringIntensity * 1.5
+	}
+
+	bg := exp(-r * 1.0) * (0.05 + Volume * 0.1)
+	result += vec3(bg * 0.2, bg * 0.4, bg * 0.6)
+
+	result = result / (result + 0.5)
+	result = pow(result, vec3(0.9))
+
+	return result
+}
+
+// Fragment shader entry point.
+func Fragment(dstPos vec4, srcPos vec2, srcColor vec4) vec4 {
+	uv := (dstPos.xy - imageDstOrigin()) / Resolution
+	center := vec2(0.5)
+
+	mode := int(Mode)
+	var result vec3
+
+	if mode == 0 {
+		result = modeSpiral(uv, center, Time)
+	} else if mode == 1 {
+		result = modeMandelbrot(uv, center, Time)
+	} else if mode == 2 {
+		result = modeJulia(uv, center, Time)
+	} else if mode == 3 {
+		result = modeLissajous(uv, center, Time)
+	} else if mode == 4 {
+		result = modeTorusKnot(uv, center, Time)
+	} else if mode == 5 {
+		result = modeReactionDiffusion(uv, center, Time)
+	} else if mode == 6 {
+		result = modeWaveform(uv, center, Time)
+	} else {
+		result = modeParticles(uv, center, Time)
+	}
+
+	result = result / (result + 0.5)
+	result = pow(result, vec3(0.85))
+
+	return vec4(result, 1.0)
+}

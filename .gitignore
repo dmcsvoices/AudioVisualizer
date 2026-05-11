@@ -1,0 +1,20 @@
+# Compiled binary (same name as module)
+swirling
+*.exe
+
+# Audio files — runtime inputs, not source
+*.mp3
+*.wav
+*.flac
+*.ogg
+
+# macOS
+.DS_Store
+
+# Secrets & credentials
+.env
+.env.*
+*.pem
+*.key
+secrets.*
+credentials.*
