@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	_ "embed"
-	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -14,8 +13,8 @@ import (
 	mp3dec "github.com/hajimehoshi/go-mp3"
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/audio"
-	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
+	"github.com/ncruces/zenity"
 )
 
 //go:embed shader.kage
@@ -29,41 +28,120 @@ const (
 	targetRate   = 44100
 )
 
+type AppState int
+
+const (
+	StateIdle      AppState = iota
+	StateLive
+	StateRendering
+	StateRenderDone
+)
+
 var shaderProgram *ebiten.Shader
 var audioContext *audio.Context
 
 type Game struct {
-	time       float64
-	mouseX     float32
-	mouseY     float32
-	pointCount int
-	mode       int
-	modeName   string
-	samples    []float32
-	pos        int
-	volume     float32
-	bands      [numBands]float32
-	bass       float32
-	mids       float32
-	treble     float32
-	playing    bool
-	loaded     bool
-	loadError  string
+	state         AppState
+	audioFile     string
+	audioDuration float64
+
+	time     float64
+	mouseX   float32
+	mouseY   float32
+	mode     int
+	modeName string
+
+	samples     []float32
+	pos         int
+	volume      float32
+	bands       [numBands]float32
+	bass        float32
+	mids        float32
+	treble      float32
+
+	playing     bool
+	loaded      bool
+	loadError   string
 	audioPlayer *audio.Player
+
+	audioFileChan  chan string
+	renderSaveChan chan string
+	pickerActive   bool
+	saverActive    bool
+
+	renderer    *Renderer
+	renderError string
+	renderPath  string
 }
 
 var modeNames = []string{
-	"1: Spiral",
-	"2: Mandelbrot",
-	"3: Julia Set",
-	"4: Lissajous",
-	"5: Torus Knot",
-	"6: Reaction-Diffusion",
-	"7: Waveform",
-	"8: Particles",
+	"1: Spiral", "2: Mandelbrot", "3: Julia Set", "4: Lissajous",
+	"5: Torus Knot", "6: Reaction-Diffusion", "7: Waveform", "8: Particles",
 }
 
 func (g *Game) Update() error {
+	// Poll for audio file selection result
+	select {
+	case path := <-g.audioFileChan:
+		g.pickerActive = false
+		if path != "" {
+			if g.audioPlayer != nil {
+				g.audioPlayer.Close()
+				g.audioPlayer = nil
+			}
+			if err := g.loadAudio(path); err != nil {
+				g.loadError = err.Error()
+				g.loaded = false
+			} else {
+				g.audioFile = path
+				g.audioDuration = float64(len(g.samples)) / float64(targetRate)
+				g.loaded = true
+				g.loadError = ""
+				g.time = 0
+				g.pos = 0
+				g.state = StateLive
+				g.playing = true
+				g.audioPlayer.Play()
+			}
+		}
+	default:
+	}
+
+	// Poll for render save-path selection result
+	select {
+	case path := <-g.renderSaveChan:
+		g.saverActive = false
+		if path != "" {
+			g.startRender(path)
+		}
+	default:
+	}
+
+	// Poll for render completion
+	if g.state == StateRendering && g.renderer != nil {
+		select {
+		case err := <-g.renderer.done:
+			outPath := g.renderer.outputPath
+			g.renderer = nil
+			ebiten.SetVsyncEnabled(true)
+			g.time = 0
+			g.pos = 0
+			g.renderError = ""
+			if err != nil {
+				g.renderError = err.Error()
+			} else {
+				g.renderPath = outPath
+			}
+			g.state = StateRenderDone
+		default:
+		}
+	}
+
+	// Render loop is driven by Draw(); Update() only does bookkeeping above.
+	if g.state == StateRendering {
+		return nil
+	}
+
 	g.time += 1.0 / 60.0
 
 	x, y := ebiten.CursorPosition()
@@ -71,45 +149,38 @@ func (g *Game) Update() error {
 	g.mouseY = float32(y) / screenHeight
 
 	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
-		g.pointCount++
-	}
-	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonRight) {
-		g.pointCount = 0
+		mx, my := ebiten.CursorPosition()
+		g.handleButtonClick(mx, my)
 	}
 
-	if inpututil.IsKeyJustPressed(ebiten.Key1) {
-		g.mode = 0; g.modeName = modeNames[0]
-	}
-	if inpututil.IsKeyJustPressed(ebiten.Key2) {
-		g.mode = 1; g.modeName = modeNames[1]
-	}
-	if inpututil.IsKeyJustPressed(ebiten.Key3) {
-		g.mode = 2; g.modeName = modeNames[2]
-	}
-	if inpututil.IsKeyJustPressed(ebiten.Key4) {
-		g.mode = 3; g.modeName = modeNames[3]
-	}
-	if inpututil.IsKeyJustPressed(ebiten.Key5) {
-		g.mode = 4; g.modeName = modeNames[4]
-	}
-	if inpututil.IsKeyJustPressed(ebiten.Key6) {
-		g.mode = 5; g.modeName = modeNames[5]
-	}
-	if inpututil.IsKeyJustPressed(ebiten.Key7) {
-		g.mode = 6; g.modeName = modeNames[6]
-	}
-	if inpututil.IsKeyJustPressed(ebiten.Key8) {
-		g.mode = 7; g.modeName = modeNames[7]
+	// Mode keys 1-8
+	for i := 0; i < 8; i++ {
+		if inpututil.IsKeyJustPressed(ebiten.Key1 + ebiten.Key(i)) {
+			g.mode = i
+			g.modeName = modeNames[i]
+		}
 	}
 
 	if inpututil.IsKeyJustPressed(ebiten.KeySpace) {
-		if g.loaded && g.playing {
-			g.audioPlayer.Pause()
-			g.playing = false
-		} else if g.loaded {
-			g.audioPlayer.Rewind()
-			g.audioPlayer.Play()
-			g.playing = true
+		switch g.state {
+		case StateLive:
+			if g.loaded {
+				if g.playing {
+					g.audioPlayer.Pause()
+					g.playing = false
+				} else {
+					g.audioPlayer.Rewind()
+					g.audioPlayer.Play()
+					g.playing = true
+				}
+			}
+		case StateRenderDone:
+			g.state = StateLive
+			if g.loaded {
+				g.audioPlayer.Rewind()
+				g.audioPlayer.Play()
+				g.playing = true
+			}
 		}
 	}
 
@@ -117,100 +188,136 @@ func (g *Game) Update() error {
 		return ebiten.Termination
 	}
 
-	g.computeFrequencyData()
+	g.computeFrequencyData(audioBufSize)
 	return nil
 }
 
-func (g *Game) computeFrequencyData() {
-	if !g.loaded || !g.playing || len(g.samples) == 0 {
-		g.volume = 0
-		for i := range g.bands {
-			g.bands[i] = 0
-		}
-		g.bass = 0
-		g.mids = 0
-		g.treble = 0
+func (g *Game) handleButtonClick(mx, my int) {
+	if openAudioButton().Contains(mx, my) && !g.pickerActive {
+		g.pickerActive = true
+		go func() {
+			f, err := zenity.SelectFile(
+				zenity.Title("Select Audio File"),
+				zenity.FileFilters{{Name: "Audio Files", Patterns: []string{"*.mp3", "*.wav"}}},
+			)
+			if err == nil {
+				g.audioFileChan <- f
+			} else {
+				g.audioFileChan <- "" // cancelled or error — signals pickerActive reset
+			}
+		}()
 		return
 	}
 
-	n := audioBufSize
-	if g.pos+n > len(g.samples) {
-		n = len(g.samples) - g.pos
-		if n <= 0 {
-			g.pos = 0
-			n = audioBufSize
-			if n > len(g.samples) {
-				n = len(g.samples)
+	if startRenderButton().Contains(mx, my) && g.loaded && g.state == StateLive && !g.saverActive {
+		g.saverActive = true
+		go func() {
+			path, err := zenity.SelectFileSave(
+				zenity.Title("Save Video As"),
+				zenity.FileFilters{{Name: "MP4 Video", Patterns: []string{"*.mp4"}}},
+				zenity.Filename("visualizer.mp4"),
+			)
+			if err == nil {
+				g.renderSaveChan <- path
+			} else {
+				g.renderSaveChan <- "" // cancelled
 			}
-		}
+		}()
 	}
+}
 
-	buf := make([]float32, n)
-	copy(buf, g.samples[g.pos:g.pos+n])
-	g.pos += n
-
-	// RMS volume.
-	sumSq := 0.0
-	for i := 0; i < n; i++ {
-		sumSq += float64(buf[i]) * float64(buf[i])
+func (g *Game) startRender(outputPath string) {
+	g.renderError = ""
+	if g.playing {
+		g.audioPlayer.Pause()
+		g.playing = false
 	}
-	g.volume = float32(math.Sqrt(sumSq / float64(n))) * 3.0
-	if g.volume > 1.0 {
-		g.volume = 1.0
+	r, err := NewRenderer(g.audioFile, outputPath, g.audioDuration)
+	if err != nil {
+		g.renderError = err.Error()
+		g.state = StateRenderDone
+		return
 	}
-
-	// DFT for 8 frequency bands.
-	for k := 0; k < numBands; k++ {
-		var re, im float64
-		for i := 0; i < n; i++ {
-			angle := 2.0 * math.Pi * float64(k) * float64(i) / float64(n)
-			re += float64(buf[i]) * math.Cos(angle)
-			im -= float64(buf[i]) * math.Sin(angle)
-		}
-		mag := math.Sqrt(re*re + im*im) / float64(n)
-		g.bands[k] = float32(mag) * 5.0
-		if g.bands[k] > 1.0 {
-			g.bands[k] = 1.0
-		}
-	}
-
-	g.bass = (g.bands[0] + g.bands[1]) * 0.5
-	g.mids = (g.bands[2] + g.bands[3]) * 0.5
-	g.treble = (g.bands[4] + g.bands[5] + g.bands[6] + g.bands[7]) * 0.25
+	g.renderer = r
+	g.time = 0
+	g.pos = 0
+	g.state = StateRendering
+	ebiten.SetVsyncEnabled(false)
 }
 
 func (g *Game) Draw(screen *ebiten.Image) {
-	uniforms := map[string]interface{}{
-		"Time":        g.time,
-		"Mouse":       []float32{g.mouseX, g.mouseY},
-		"Resolution":  []float32{float32(screenWidth), float32(screenHeight)},
-		"MouseActive": float32(1.0),
+	if g.state == StateRendering && g.renderer != nil {
+		g.drawRenderFrame(screen)
+		return
+	}
+
+	uniforms := g.buildUniforms(float32(screenWidth), float32(screenHeight))
+	screen.DrawRectShader(screenWidth, screenHeight, shaderProgram, &ebiten.DrawRectShaderOptions{
+		Uniforms: uniforms,
+	})
+	DrawHUD(screen, g)
+}
+
+func (g *Game) drawRenderFrame(screen *ebiten.Image) {
+	r := g.renderer
+
+	if r.finishing {
+		// Show the last rendered frame while FFmpeg finalizes
+		op := &ebiten.DrawImageOptions{}
+		op.GeoM.Scale(float64(screenWidth)/float64(renderWidth), float64(screenHeight)/float64(renderHeight))
+		screen.DrawImage(r.offscreen, op)
+		DrawRenderProgress(screen, r.Progress, r.outputPath, true)
+		return
+	}
+
+	// Render shader at 1920x1080 to offscreen image
+	uniforms := g.buildUniforms(float32(renderWidth), float32(renderHeight))
+	r.offscreen.DrawRectShader(renderWidth, renderHeight, shaderProgram, &ebiten.DrawRectShaderOptions{
+		Uniforms: uniforms,
+	})
+
+	// Read pixels and push to FFmpeg pipe (blocks naturally if encoder is behind)
+	pixels := make([]byte, renderWidth*renderHeight*4)
+	r.offscreen.ReadPixels(pixels)
+	r.frameChan <- pixels
+
+	// Advance render state
+	r.framesDone++
+	r.Progress = float32(r.framesDone) / float32(r.totalFrames)
+	g.time += 1.0 / 60.0
+	g.computeFrequencyData(samplesPerRenderFrame)
+
+	// Draw scaled preview to window
+	op := &ebiten.DrawImageOptions{}
+	op.GeoM.Scale(float64(screenWidth)/float64(renderWidth), float64(screenHeight)/float64(renderHeight))
+	screen.DrawImage(r.offscreen, op)
+	DrawRenderProgress(screen, r.Progress, r.outputPath, false)
+
+	// Check completion
+	if r.framesDone >= r.totalFrames {
+		r.finishing = true
+		close(r.frameChan)
+	}
+}
+
+func (g *Game) buildUniforms(w, h float32) map[string]interface{} {
+	mouseX, mouseY := g.mouseX, g.mouseY
+	mouseActive := float32(1.0)
+	if g.state == StateRendering {
+		mouseX, mouseY = 0.5, 0.5
+		mouseActive = 0.0
+	}
+	return map[string]interface{}{
+		"Time":        float32(g.time),
+		"Mouse":       []float32{mouseX, mouseY},
+		"Resolution":  []float32{w, h},
+		"MouseActive": mouseActive,
 		"Mode":        float32(g.mode),
 		"Volume":      g.volume,
 		"Bass":        g.bass,
 		"Mids":        g.mids,
 		"Treble":      g.treble,
 		"Bands":       []float32{g.bands[0], g.bands[1], g.bands[2], g.bands[3], g.bands[4], g.bands[5], g.bands[6], g.bands[7]},
-	}
-
-	screen.DrawRectShader(screenWidth, screenHeight, shaderProgram, &ebiten.DrawRectShaderOptions{
-		Uniforms: uniforms,
-	})
-
-	hudY := screenHeight - 50
-	ebitenutil.DebugPrintAt(screen, g.modeName, 10, hudY-20)
-	if g.loaded {
-		status := "PAUSED"
-		if g.playing {
-			status = "PLAYING"
-		}
-		ebitenutil.DebugPrintAt(screen, fmt.Sprintf("Audio: %s %.0f%% | Space: toggle | Click (%d) | ESC quit", status, g.volume*100, g.pointCount), 10, hudY)
-	} else if g.loadError != "" {
-		ebitenutil.DebugPrintAt(screen, "Usage: go run . -audio file.wav", 10, hudY-20)
-		ebitenutil.DebugPrintAt(screen, g.loadError, 10, hudY)
-	} else {
-		ebitenutil.DebugPrintAt(screen, "Usage: go run . -audio file.wav", 10, hudY-20)
-		ebitenutil.DebugPrintAt(screen, "Press any mode key to start", 10, hudY)
 	}
 }
 
@@ -219,9 +326,6 @@ func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
 }
 
 func main() {
-	audioFile := flag.String("audio", "", "Path to WAV audio file")
-	flag.Parse()
-
 	var err error
 	shaderProgram, err = ebiten.NewShader(kageSource)
 	if err != nil {
@@ -232,20 +336,11 @@ func main() {
 	audioContext = audio.NewContext(targetRate)
 
 	game := &Game{
-		time:     0,
-		mode:     0,
-		modeName: modeNames[0],
-	}
-
-	if *audioFile != "" {
-		if err := game.loadAudio(*audioFile); err != nil {
-			game.loadError = fmt.Sprintf("Failed to load audio: %v", err)
-			game.loaded = false
-		} else {
-			game.loaded = true
-			game.playing = true
-			game.audioPlayer.Play()
-		}
+		state:          StateIdle,
+		mode:           0,
+		modeName:       modeNames[0],
+		audioFileChan:  make(chan string, 1),
+		renderSaveChan: make(chan string, 1),
 	}
 
 	ebiten.SetWindowSize(screenWidth, screenHeight)
@@ -255,6 +350,63 @@ func main() {
 	if err := ebiten.RunGame(game); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func (g *Game) computeFrequencyData(windowSize int) {
+	isActive := g.playing || g.state == StateRendering
+	if !g.loaded || !isActive || len(g.samples) == 0 {
+		g.volume = 0
+		for i := range g.bands {
+			g.bands[i] = 0
+		}
+		g.bass = 0
+		g.mids = 0
+		g.treble = 0
+		return
+	}
+
+	n := windowSize
+	if g.pos+n > len(g.samples) {
+		n = len(g.samples) - g.pos
+		if n <= 0 {
+			g.pos = 0
+			n = windowSize
+			if n > len(g.samples) {
+				n = len(g.samples)
+			}
+		}
+	}
+
+	buf := make([]float32, n)
+	copy(buf, g.samples[g.pos:g.pos+n])
+	g.pos += n
+
+	sumSq := 0.0
+	for i := 0; i < n; i++ {
+		sumSq += float64(buf[i]) * float64(buf[i])
+	}
+	g.volume = float32(math.Sqrt(sumSq/float64(n))) * 3.0
+	if g.volume > 1.0 {
+		g.volume = 1.0
+	}
+
+	for k := 0; k < numBands; k++ {
+		var re, im float64
+		for i := 0; i < n; i++ {
+			angle := 2.0 * math.Pi * float64(k) * float64(i) / float64(n)
+			re += float64(buf[i]) * math.Cos(angle)
+			im -= float64(buf[i]) * math.Sin(angle)
+		}
+		mag := math.Sqrt(re*re+im*im) / float64(n)
+		g.bands[k] = float32(mag) * 5.0
+		if g.bands[k] > 1.0 {
+			g.bands[k] = 1.0
+		}
+	}
+
+	g.bass = (g.bands[0] + g.bands[1]) * 0.5
+	g.mids = (g.bands[2] + g.bands[3]) * 0.5
+	g.treble = (g.bands[4] + g.bands[5] + g.bands[6] + g.bands[7]) * 0.25
 }
 
 func (g *Game) loadAudio(path string) error {
@@ -269,15 +421,12 @@ func (g *Game) loadAudio(path string) error {
 		return err
 	}
 
-	// Try MP3 first (check magic bytes: ID3 or FFF/FF2/FF8..).
 	isMP3 := len(data) >= 3 && (data[0] == 0xFF && (data[1]&0xE0) == 0xE0 ||
-		(data[2] == 0x49 && data[3] == 0x44 && data[4] == 0x33))
+		(len(data) >= 5 && data[0] == 0x49 && data[1] == 0x44 && data[2] == 0x33))
 
 	if isMP3 {
 		return g.loadMP3(bytes.NewReader(data), data)
 	}
-
-	// Fall back to WAV.
 	return g.loadWAV(data)
 }
 
@@ -320,7 +469,6 @@ func (g *Game) loadWAV(data []byte) error {
 		return fmt.Errorf("failed to create audio player: %w", err)
 	}
 	g.audioPlayer = player
-
 	return nil
 }
 
@@ -332,7 +480,6 @@ func (g *Game) loadMP3(r io.Reader, rawData []byte) error {
 
 	srcRate := d.SampleRate()
 
-	// Read all raw PCM data from the MP3 decoder.
 	buf := make([]byte, 4096)
 	var rawPCM []byte
 	for {
@@ -345,20 +492,26 @@ func (g *Game) loadMP3(r io.Reader, rawData []byte) error {
 		}
 	}
 
-	// Convert 16-bit LE PCM to float32 [-1, 1].
 	totalSamples := len(rawPCM) / 2
-	g.samples = make([]float32, totalSamples)
+	pcm16 := make([]float32, totalSamples)
 	for i := 0; i < totalSamples; i++ {
 		sample := int16(rawPCM[i*2]) | int16(rawPCM[i*2+1])<<8
-		g.samples[i] = float32(sample) / 32768.0
+		pcm16[i] = float32(sample) / 32768.0
 	}
 
 	if srcRate != targetRate {
-		g.samples = resample(g.samples, srcRate, targetRate)
+		pcm16 = resample(pcm16, srcRate, targetRate)
 	}
 
-	// Encode back to WAV for Ebitengine playback.
-	wavData, err := encodePCMToWAV(g.samples, targetRate)
+	// go-mp3 always decodes stereo interleaved. Downmix to mono for analysis
+	// using len(pcm16) *after* resampling — totalSamples reflects the pre-resample size.
+	n := len(pcm16)
+	g.samples = make([]float32, n/2)
+	for i := range g.samples {
+		g.samples[i] = (pcm16[i*2] + pcm16[i*2+1]) * 0.5
+	}
+
+	wavData, err := encodePCMToWAV(pcm16, targetRate)
 	if err != nil {
 		return fmt.Errorf("failed to encode WAV: %w", err)
 	}
@@ -368,11 +521,9 @@ func (g *Game) loadMP3(r io.Reader, rawData []byte) error {
 		return fmt.Errorf("failed to create audio player: %w", err)
 	}
 	g.audioPlayer = player
-
 	return nil
 }
 
-// encodePCMToWAV encodes float32 samples into a minimal WAV file.
 func encodePCMToWAV(samples []float32, sampleRate int) ([]byte, error) {
 	numChannels := int16(1)
 	bitsPerSample := int16(16)
@@ -381,11 +532,9 @@ func encodePCMToWAV(samples []float32, sampleRate int) ([]byte, error) {
 	dataSize := int32(len(samples)) * int32(bitsPerSample) / 8
 
 	buf := &bytes.Buffer{}
-
 	buf.WriteString("RIFF")
 	buf.WriteString(int32LE(36 + int32(dataSize)))
 	buf.WriteString("WAVE")
-
 	buf.WriteString("fmt ")
 	buf.WriteString(int32LE(16))
 	buf.WriteString(int16LE(1))
@@ -394,7 +543,6 @@ func encodePCMToWAV(samples []float32, sampleRate int) ([]byte, error) {
 	buf.WriteString(int32LE(byteRate))
 	buf.WriteString(int16LE(blockAlign))
 	buf.WriteString(int16LE(bitsPerSample))
-
 	buf.WriteString("data")
 	buf.WriteString(int32LE(dataSize))
 	for _, s := range samples {
@@ -407,7 +555,6 @@ func encodePCMToWAV(samples []float32, sampleRate int) ([]byte, error) {
 		buf.WriteByte(byte(val & 0xFF))
 		buf.WriteByte(byte((val >> 8) & 0xFF))
 	}
-
 	return buf.Bytes(), nil
 }
 
@@ -419,7 +566,6 @@ func int16LE(i int16) string {
 	return string([]byte{byte(i), byte(i >> 8)})
 }
 
-// resample resamples audio data from srcRate to dstRate using linear interpolation.
 func resample(src []float32, srcRate, dstRate int) []float32 {
 	if srcRate == dstRate {
 		return src

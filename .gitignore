@@ -1,5 +1,6 @@
-# Compiled binary (same name as module)
+# Compiled binaries
 swirling
+swirling-graphics
 *.exe
 
 # Audio files — runtime inputs, not source
