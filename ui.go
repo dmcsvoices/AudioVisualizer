@@ -61,9 +61,13 @@ func DrawHUD(screen *ebiten.Image, g *Game) {
 		if g.playing {
 			status = "PLAYING"
 		}
+		feedbackStr := ""
+		if g.feedbackEnabled {
+			feedbackStr = fmt.Sprintf("  |  Trail: %.0f%%  [/]", g.feedbackDecay*100)
+		}
 		ebitenutil.DebugPrintAt(screen,
-			fmt.Sprintf("Audio: %s  Vol: %.0f%%  |  Space: toggle  |  Keys 1-8: mode  |  ESC: quit",
-				status, g.volume*100),
+			fmt.Sprintf("Audio: %s  Vol: %.0f%%  |  T: trails%s  |  1-8/9/0/-/=: mode  |  ESC: quit",
+				status, g.volume*100, feedbackStr),
 			10, hudY)
 	case StateRenderDone:
 		if g.renderError != "" {

@@ -59,6 +59,22 @@ type Game struct {
 	mids        float32
 	treble      float32
 
+	smoothVolume float32
+	smoothBands  [numBands]float32
+	smoothBass   float32
+	smoothMids   float32
+	smoothTreble float32
+
+	energyHistory [43]float32
+	energyHead    int
+	beatFlash     float32
+
+	feedbackA       *ebiten.Image
+	feedbackB       *ebiten.Image
+	feedbackPing    bool
+	feedbackEnabled bool
+	feedbackDecay   float32
+
 	playing     bool
 	loaded      bool
 	loadError   string
@@ -77,6 +93,8 @@ type Game struct {
 var modeNames = []string{
 	"1: Spiral", "2: Mandelbrot", "3: Julia Set", "4: Lissajous",
 	"5: Torus Knot", "6: Reaction-Diffusion", "7: Waveform", "8: Particles",
+	"9: Newton Fractal", "0: Domain Coloring", "-: Clifford Attractor",
+	"=: Raymarching SDF", "\\: Voronoi",
 }
 
 func (g *Game) Update() error {
@@ -158,6 +176,42 @@ func (g *Game) Update() error {
 		if inpututil.IsKeyJustPressed(ebiten.Key1 + ebiten.Key(i)) {
 			g.mode = i
 			g.modeName = modeNames[i]
+		}
+	}
+	// Mode keys 9, 0, -, =, \ for modes 8-12
+	extraKeys := []struct {
+		key  ebiten.Key
+		mode int
+	}{
+		{ebiten.Key9, 8},
+		{ebiten.Key0, 9},
+		{ebiten.KeyMinus, 10},
+		{ebiten.KeyEqual, 11},
+		{ebiten.KeyBackslash, 12},
+	}
+	for _, ek := range extraKeys {
+		if inpututil.IsKeyJustPressed(ek.key) {
+			g.mode = ek.mode
+			g.modeName = modeNames[ek.mode]
+		}
+	}
+	// Feedback controls
+	if inpututil.IsKeyJustPressed(ebiten.KeyT) {
+		g.feedbackEnabled = !g.feedbackEnabled
+		if g.feedbackDecay == 0 {
+			g.feedbackDecay = 0.85
+		}
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyBracketLeft) {
+		g.feedbackDecay -= 0.05
+		if g.feedbackDecay < 0 {
+			g.feedbackDecay = 0
+		}
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyBracketRight) {
+		g.feedbackDecay += 0.05
+		if g.feedbackDecay > 0.97 {
+			g.feedbackDecay = 0.97
 		}
 	}
 
@@ -245,6 +299,13 @@ func (g *Game) startRender(outputPath string) {
 	ebiten.SetVsyncEnabled(false)
 }
 
+func (g *Game) ensureFeedbackImages(w, h int) {
+	if g.feedbackA == nil || g.feedbackA.Bounds().Dx() != w {
+		g.feedbackA = ebiten.NewImage(w, h)
+		g.feedbackB = ebiten.NewImage(w, h)
+	}
+}
+
 func (g *Game) Draw(screen *ebiten.Image) {
 	if g.state == StateRendering && g.renderer != nil {
 		g.drawRenderFrame(screen)
@@ -252,9 +313,36 @@ func (g *Game) Draw(screen *ebiten.Image) {
 	}
 
 	uniforms := g.buildUniforms(float32(screenWidth), float32(screenHeight))
-	screen.DrawRectShader(screenWidth, screenHeight, shaderProgram, &ebiten.DrawRectShaderOptions{
+
+	var images [4]*ebiten.Image
+	if g.feedbackEnabled {
+		g.ensureFeedbackImages(screenWidth, screenHeight)
+		if g.feedbackPing {
+			images[0] = g.feedbackB
+		} else {
+			images[0] = g.feedbackA
+		}
+	}
+
+	dst := screen
+	if g.feedbackEnabled {
+		if g.feedbackPing {
+			dst = g.feedbackA
+		} else {
+			dst = g.feedbackB
+		}
+	}
+
+	dst.DrawRectShader(screenWidth, screenHeight, shaderProgram, &ebiten.DrawRectShaderOptions{
 		Uniforms: uniforms,
+		Images:   images,
 	})
+
+	if g.feedbackEnabled {
+		screen.DrawImage(dst, nil)
+		g.feedbackPing = !g.feedbackPing
+	}
+
 	DrawHUD(screen, g)
 }
 
@@ -307,17 +395,23 @@ func (g *Game) buildUniforms(w, h float32) map[string]interface{} {
 		mouseX, mouseY = 0.5, 0.5
 		mouseActive = 0.0
 	}
+	feedbackDecay := float32(0.0)
+	if g.feedbackEnabled && g.state != StateRendering {
+		feedbackDecay = g.feedbackDecay
+	}
 	return map[string]interface{}{
-		"Time":        float32(g.time),
-		"Mouse":       []float32{mouseX, mouseY},
-		"Resolution":  []float32{w, h},
-		"MouseActive": mouseActive,
-		"Mode":        float32(g.mode),
-		"Volume":      g.volume,
-		"Bass":        g.bass,
-		"Mids":        g.mids,
-		"Treble":      g.treble,
-		"Bands":       []float32{g.bands[0], g.bands[1], g.bands[2], g.bands[3], g.bands[4], g.bands[5], g.bands[6], g.bands[7]},
+		"Time":          float32(g.time),
+		"Mouse":         []float32{mouseX, mouseY},
+		"Resolution":    []float32{w, h},
+		"MouseActive":   mouseActive,
+		"Mode":          float32(g.mode),
+		"Volume":        g.smoothVolume,
+		"Bass":          g.smoothBass,
+		"Mids":          g.smoothMids,
+		"Treble":        g.smoothTreble,
+		"Beat":          g.beatFlash,
+		"FeedbackDecay": feedbackDecay,
+		"Bands": []float32{g.smoothBands[0], g.smoothBands[1], g.smoothBands[2], g.smoothBands[3], g.smoothBands[4], g.smoothBands[5], g.smoothBands[6], g.smoothBands[7]},
 	}
 }
 
@@ -407,6 +501,28 @@ func (g *Game) computeFrequencyData(windowSize int) {
 	g.bass = (g.bands[0] + g.bands[1]) * 0.5
 	g.mids = (g.bands[2] + g.bands[3]) * 0.5
 	g.treble = (g.bands[4] + g.bands[5] + g.bands[6] + g.bands[7]) * 0.25
+
+	const alpha = float32(0.25)
+	g.smoothVolume = alpha*g.volume + (1-alpha)*g.smoothVolume
+	for i := range g.bands {
+		g.smoothBands[i] = alpha*g.bands[i] + (1-alpha)*g.smoothBands[i]
+	}
+	g.smoothBass = (g.smoothBands[0] + g.smoothBands[1]) * 0.5
+	g.smoothMids = (g.smoothBands[2] + g.smoothBands[3]) * 0.5
+	g.smoothTreble = (g.smoothBands[4] + g.smoothBands[5] + g.smoothBands[6] + g.smoothBands[7]) * 0.25
+
+	instantEnergy := g.smoothBass
+	var avgEnergy float32
+	for _, e := range g.energyHistory {
+		avgEnergy += e
+	}
+	avgEnergy /= float32(len(g.energyHistory))
+	if instantEnergy > 1.5*avgEnergy && instantEnergy > 0.1 {
+		g.beatFlash = 1.0
+	}
+	g.beatFlash *= 0.85
+	g.energyHistory[g.energyHead%43] = instantEnergy
+	g.energyHead++
 }
 
 func (g *Game) loadAudio(path string) error {

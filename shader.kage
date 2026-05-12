@@ -13,6 +13,8 @@ var Bass float
 var Mids float
 var Treble float
 var Bands [8]float
+var Beat float
+var FeedbackDecay float
 
 // --- Mode 0: Spiral (audio-reactive) ---
 func modeSpiral(uv vec2, center vec2, t float) vec3 {
@@ -494,6 +496,230 @@ func modeParticles(uv vec2, center vec2, t float) vec3 {
 	return result
 }
 
+// --- Helpers ---
+func hsvToRgb(h float, s float, v float) vec3 {
+	h6 := h * 6.0
+	i := floor(h6)
+	f := h6 - i
+	p := v * (1.0 - s)
+	q := v * (1.0 - s*f)
+	tt := v * (1.0 - s*(1.0-f))
+	m := int(mod(i, 6.0))
+	if m == 0 { return vec3(v, tt, p) }
+	if m == 1 { return vec3(q, v, p) }
+	if m == 2 { return vec3(p, v, tt) }
+	if m == 3 { return vec3(p, q, v) }
+	if m == 4 { return vec3(tt, p, v) }
+	return vec3(v, p, q)
+}
+
+func cross3(a vec3, b vec3) vec3 {
+	return vec3(
+		a.y*b.z - a.z*b.y,
+		a.z*b.x - a.x*b.z,
+		a.x*b.y - a.y*b.x,
+	)
+}
+
+func sdSphere(p vec3, r float) float { return length(p) - r }
+
+func sdTorus(p vec3, t vec2) float {
+	q := vec2(length(vec2(p.x, p.z)) - t.x, p.y)
+	return length(q) - t.y
+}
+
+func sdScene(p vec3) float {
+	return min(sdSphere(p, 0.5 + Bass*0.4), sdTorus(p, vec2(1.0 + Mids*0.5, 0.2 + Treble*0.15)))
+}
+
+func calcNormal(p vec3) vec3 {
+	e := 0.001
+	ex := vec3(e, 0.0, 0.0)
+	ey := vec3(0.0, e, 0.0)
+	ez := vec3(0.0, 0.0, e)
+	return normalize(vec3(
+		sdScene(p+ex) - sdScene(p-ex),
+		sdScene(p+ey) - sdScene(p-ey),
+		sdScene(p+ez) - sdScene(p-ez),
+	))
+}
+
+// --- Mode 8: Newton Fractal (f(z) = z^3 - 1) ---
+func modeNewton(uv vec2, t float) vec3 {
+	zoom := 1.5 + Bass*0.8 + Beat*0.4
+	zx := (uv.x - 0.5) * 3.0 / zoom
+	zy := (uv.y - 0.5) * 3.0 / zoom + Mids*0.3
+
+	finalRoot := 3  // 3 = unconverged
+	for iter := 0; iter < 60; iter++ {
+		zx2 := zx * zx
+		zy2 := zy * zy
+		// f(z) = z^3 - 1
+		fx := zx2*zx - 3.0*zx*zy2 - 1.0
+		fy := 3.0*zx2*zy - zy2*zy
+		// f'(z) = 3z^2
+		dfx := 3.0 * (zx2 - zy2)
+		dfy := 6.0 * zx * zy
+		// z -= f(z)/f'(z) via complex division
+		denom := dfx*dfx + dfy*dfy + 0.00001
+		zx -= (fx*dfx + fy*dfy) / denom
+		zy -= (fy*dfx - fx*dfy) / denom
+
+		if length(vec2(zx-1.0, zy)) < 0.002 { finalRoot = 0; break }
+		if length(vec2(zx+0.5, zy-0.866)) < 0.002 { finalRoot = 1; break }
+		if length(vec2(zx+0.5, zy+0.866)) < 0.002 { finalRoot = 2; break }
+	}
+
+	if finalRoot == 3 {
+		return vec3(0.02)
+	}
+	dist := length(vec2(zx, zy))
+	shade := 0.4 + 0.6*exp(-dist*0.5)
+	sat := 0.7 + Treble*0.3
+	hue := mod(float(finalRoot)/3.0 + t*0.04, 1.0)
+	return hsvToRgb(hue, sat, shade)
+}
+
+// --- Mode 9: Domain Coloring (f(z) = z^4 - 1 + Bass*z^2) ---
+func modeDomainColor(uv vec2, t float) vec3 {
+	zoom := 1.5 + Mids*0.8
+	zx := (uv.x - 0.5) * 4.0 / zoom
+	zy := (uv.y - 0.5) * 4.0 / zoom
+
+	// Slowly rotate the input plane
+	cosT := cos(t * 0.05)
+	sinT := sin(t * 0.05)
+	rzx := zx*cosT - zy*sinT
+	rzy := zx*sinT + zy*cosT
+	zx = rzx; zy = rzy
+
+	// z^2
+	z2x := zx*zx - zy*zy
+	z2y := 2.0 * zx * zy
+	// z^4 = (z^2)^2
+	z4x := z2x*z2x - z2y*z2y
+	z4y := 2.0 * z2x * z2y
+	// f(z) = z^4 - 1 + Bass*z^2
+	fx := z4x - 1.0 + Bass*z2x
+	fy := z4y + Bass*z2y
+
+	mag := length(vec2(fx, fy)) + 0.001
+	arg := atan2(fy, fx)
+	hue := mod(arg/(2.0*3.14159265) + 1.0, 1.0)
+	bright := clamp(0.5 + 0.5*sin(log(mag)*2.0) + Beat*0.3, 0.0, 1.0)
+	sat := 0.85 + Treble*0.15
+	return hsvToRgb(hue, sat, bright)
+}
+
+// --- Mode 10: Clifford Attractor ---
+func modeClifford(uv vec2, t float) vec3 {
+	a := -1.4 + Bass*0.8
+	b := 1.6 + Mids*0.8
+	c := 1.0 + Treble*0.5
+	d := 0.7 + smoothstep(0.0, 1.0, Volume)*0.3
+
+	x := sin(t * 0.1)
+	y := cos(t * 0.13)
+
+	result := vec3(0.0)
+	for i := 0; i < 300; i++ {
+		nx := sin(a*y) + c*cos(a*x)
+		ny := sin(b*x) + d*cos(b*y)
+		x = nx; y = ny
+
+		px := x*0.25 + 0.5
+		py := y*0.25 + 0.5
+		dist := length(uv - vec2(px, py))
+		glow := exp(-dist*dist * 800.0)
+
+		phase := float(i) / 300.0
+		c1 := sin(phase*6.283 + t*0.3 + Bass*2.0)*0.5 + 0.5
+		c2 := sin(phase*6.283 + 2.094 + t*0.2 + Mids*2.0)*0.5 + 0.5
+		c3 := sin(phase*6.283 + 4.189 + t*0.4 + Treble)*0.5 + 0.5
+		result += vec3(c1, c2, c3) * glow
+	}
+	result = result / (result + 0.5)
+	return result
+}
+
+// --- Mode 11: Raymarching SDF ---
+func modeRaymarch(uv vec2, t float) vec3 {
+	camDist := 3.0 - Beat*0.5
+	camAngle := t * 0.25
+	ro := vec3(sin(camAngle)*camDist, 1.2, cos(camAngle)*camDist)
+
+	fwd := normalize(vec3(0.0) - ro)
+	right := normalize(cross3(vec3(0.0, 1.0, 0.0), fwd))
+	up := cross3(fwd, right)
+
+	ndc := uv*2.0 - vec2(1.0)
+	rd := normalize(fwd + right*ndc.x + up*ndc.y)
+
+	tDist := float(0.0)
+	hit := false
+	for i := 0; i < 64; i++ {
+		p := ro + rd*tDist
+		d := sdScene(p)
+		if d < 0.001 { hit = true; break }
+		if tDist > 20.0 { break }
+		tDist += d
+	}
+
+	if !hit {
+		return vec3(0.05, 0.05, 0.12) + vec3(0.0, 0.0, 0.05)*max(0.0, rd.y)
+	}
+
+	hitP := ro + rd*tDist
+	n := calcNormal(hitP)
+	lightDir := normalize(vec3(1.0, 2.0, 1.5))
+	diff := max(0.0, dot(n, lightDir))
+	negL := vec3(0.0) - lightDir
+	refl := negL - n*(2.0*dot(n, negL))
+	negRd := vec3(0.0) - rd
+	spec := pow(max(0.0, dot(refl, negRd)), 32.0) * (0.3 + Treble*0.7)
+	ao := 0.5 + 0.5*n.y
+	c1 := sin(tDist*0.5 + t*0.3 + Bass*2.0)*0.5 + 0.5
+	c2 := sin(tDist*0.5 + 2.094 + t*0.2 + Mids*2.0)*0.5 + 0.5
+	c3 := sin(tDist*0.5 + 4.189 + t*0.4)*0.5 + 0.5
+	col := vec3(c1, c2, c3) * (diff*0.8 + 0.2) * ao
+	col += vec3(1.0) * spec
+	fog := exp(-tDist * 0.06)
+	return mix(vec3(0.05, 0.05, 0.12), col, fog)
+}
+
+// --- Mode 12: Voronoi / Flow Field ---
+func modeVoronoi(uv vec2, t float) vec3 {
+	minDist := 9999.0
+	minDist2 := 9999.0
+	cellID := float(0.0)
+
+	for i := 0; i < 16; i++ {
+		angle := float(i)*0.3927 + t*(0.3 + Bands[i%8]*0.4)
+		r := 0.3 + Bands[i%8]*0.25 + Bass*0.08
+		sx := cos(angle)*r + 0.5
+		sy := sin(angle)*r + 0.5
+		d := length(uv - vec2(sx, sy))
+		if d < minDist {
+			minDist2 = minDist
+			minDist = d
+			cellID = float(i)
+		} else if d < minDist2 {
+			minDist2 = d
+		}
+	}
+
+	edge := minDist2 - minDist
+	edgeGlow := exp(-edge * (80.0 + Treble*120.0)) * (0.8 + Beat*0.5)
+
+	hue := (cellID/16.0 + t*0.05) - floor(cellID/16.0 + t*0.05)
+	cellCol := hsvToRgb(hue, 0.7 + Mids*0.3, 0.3 + minDist*0.5)
+	edgeCol := vec3(0.9, 0.95, 1.0) * edgeGlow
+
+	result := cellCol + edgeCol
+	result = result / (result + 0.4)
+	return result
+}
+
 // Fragment shader entry point.
 func Fragment(dstPos vec4, srcPos vec2, srcColor vec4) vec4 {
 	uv := (dstPos.xy - imageDstOrigin()) / Resolution
@@ -516,12 +742,28 @@ func Fragment(dstPos vec4, srcPos vec2, srcColor vec4) vec4 {
 		result = modeReactionDiffusion(uv, center, Time)
 	} else if mode == 6 {
 		result = modeWaveform(uv, center, Time)
-	} else {
+	} else if mode == 7 {
 		result = modeParticles(uv, center, Time)
+	} else if mode == 8 {
+		result = modeNewton(uv, Time)
+	} else if mode == 9 {
+		result = modeDomainColor(uv, Time)
+	} else if mode == 10 {
+		result = modeClifford(uv, Time)
+	} else if mode == 11 {
+		result = modeRaymarch(uv, Time)
+	} else {
+		result = modeVoronoi(uv, Time)
 	}
 
-	result = result / (result + 0.5)
+	result = clamp(result / (result + 0.5), vec3(0.0), vec3(1.0))
 	result = pow(result, vec3(0.85))
+
+	if FeedbackDecay > 0.0 {
+		feedPos := dstPos.xy - imageDstOrigin() + imageSrc0Origin()
+		prev := imageSrc0At(feedPos).rgb
+		result = mix(result, prev, FeedbackDecay)
+	}
 
 	return vec4(result, 1.0)
 }
